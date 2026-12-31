@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -321,6 +322,9 @@ def analizza(storico, statistiche, calendario, corsi, adesso, qualifiche=None, e
 
     regola = calcola_regola(effettuati, da_fare, adesso)
 
+    import anni as schede_anni
+    schede_anni.applica_scadenze(qualifiche or [], schede_anni.carica_regole_scadenze(), adesso)
+
     import calendario_icloud
     for t in disponibili + da_fare:
         t["impegno"], t["impegni"] = (calendario_icloud.conflitti(t, eventi) if eventi else (None, []))
@@ -328,6 +332,7 @@ def analizza(storico, statistiche, calendario, corsi, adesso, qualifiche=None, e
     return {
         "adesso": adesso,
         "regola": regola,
+        "per_anno": schede_anni.analizza_anni(effettuati, da_fare, adesso),
         "effettuati": effettuati, "da_fare": da_fare, "in_sospeso": in_sospeso, "altri": altri,
         "statistiche": statistiche, "anni": dict(sorted(anni.items(), reverse=True)),
         "attivita": sorted(attivita.items(), key=lambda kv: -kv[1]["ore_reali"]),
@@ -479,29 +484,38 @@ def riga_impegni(t):
     return f'<div class="impegno giallo">📅 <b>Questo giorno hai già un altro evento</b><br>{voci}</div>'
 
 
+def riquadro_sospetti(turni):
+    if not turni:
+        return ""
+    voci = "".join(
+        f'<li><a href="{e(t["link"])}" target="_blank" rel="noopener">{e(titolo_breve(t["turno"]))}</a> '
+        f'({e(t["attivita"])}): {e(f_orario(t))} = <b>{f_ore(t["ore"])} ore</b> su GAIA</li>' for t in turni)
+    titolo = "1 turno" if len(turni) == 1 else f"{len(turni)} turni"
+    return (f'<details class="box avviso"><summary><b>⚠ {titolo} con durata '
+            f'sospetta</b> <span class="sub">(tocca per vedere)</span></summary>'
+            f'<p class="sub">Durano più di {TETTO_ORE_TURNO:g} ore, probabilmente per una data di fine '
+            f'sbagliata su GAIA. Nelle "ore reali" contano {TETTO_ORE_TURNO:g} ore ciascuno.</p>'
+            f'<ul>{voci}</ul></details>')
+
+
+def tabella_attivita(attivita):
+    if not attivita:
+        return '<p class="vuoto">Nessuna attività.</p>'
+    righe = "".join(
+        f'<tr><td>{e(n)}</td><td class="n">{v["turni"]}</td><td class="n">{f_ore(v["ore_reali"])}</td></tr>'
+        for n, v in attivita)
+    return (f'<div class="scorri"><table><tr><th>Attività</th><th class="n">Turni</th>'
+            f'<th class="n">Ore reali</th></tr>{righe}</table></div>')
+
+
 def costruisci_pagina(d, file_calendario=""):
+    import anni as schede_anni
+    import grafica
     adesso = d["adesso"]
     tot, ua = d["totale"], d["ultimo_anno"]
     stat_gaia = d["statistiche"][-1] if d["statistiche"] else None
 
-    # --- riepilogo
-    cartelle = [
-        ("Turni effettuati", len(d["effettuati"]), "dall'inizio dello storico"),
-        ("Ore reali", f_ore(tot["ore_reali"]), f"max {TETTO_ORE_TURNO:g} h per turno"),
-        ("Da fare", len(d["da_fare"]), "turni approvati in arrivo"),
-        ("In sospeso", len(d["in_sospeso"]), "richieste in attesa"),
-    ]
-    html_cartelle = "".join(
-        f'<div class="card"><div class="num">{e(v)}</div><div class="lab">{e(n)}</div>'
-        f'<div class="sub">{e(s)}</div></div>' for n, v, s in cartelle)
-
-    prossimo = ""
-    if d["da_fare"]:
-        p = d["da_fare"][0]
-        prossimo = (f'<div class="box evidenza"><b>Prossimo turno:</b> '
-                    f'<a href="{e(p["link"])}" target="_blank" rel="noopener">{e(titolo_breve(p["turno"]))}</a> '
-                    f'({e(p["attivita"])}) — {e(f_orario(p))}</div>')
-
+    # --- riepilogo (home)
     righe_gaia = "".join(
         f'<tr><td>{e(s["periodo"])}</td><td class="n">{s["turni"]}</td>'
         f'<td class="n">{f_ore(s["ore"])}</td></tr>' for s in reversed(d["statistiche"]))
@@ -526,43 +540,16 @@ def costruisci_pagina(d, file_calendario=""):
                      f'{f_ore(stat_gaia["ore"])} ore</b> ({e(esito)}). Ore reali nello stesso periodo: '
                      f'<b>{f_ore(ua["ore_reali"])}</b>.</p>')
 
-    sospetti = ""
-    if d["sospetti"]:
-        voci = "".join(
-            f'<li><a href="{e(t["link"])}" target="_blank" rel="noopener">{e(titolo_breve(t["turno"]))}</a> '
-            f'({e(t["attivita"])}): {e(f_orario(t))} = <b>{f_ore(t["ore"])} ore</b> su GAIA</li>'
-            for t in d["sospetti"])
-        sospetti = (f'<details class="box avviso"><summary><b>⚠ {len(d["sospetti"])} turni con durata '
-                    f'sospetta</b> <span class="sub">(tocca per vedere)</span></summary>'
-                    f'<p class="sub">Durano più di {TETTO_ORE_TURNO:g} ore, probabilmente per una data di fine '
-                    f'sbagliata su GAIA. Nelle "ore reali" contano {TETTO_ORE_TURNO:g} ore ciascuno.</p>'
-                    f'<ul>{voci}</ul></details>')
-
-    r = d["regola"]
-    icone = {"ok": "✔", "attenzione": "⏳", "allarme": "⚠"}
-    pallini = "".join(
-        f'<span class="pallino {"pieno" if i < r["fatti"] else "previsto" if i < r["fatti"] + r["previsti"] else ""}"></span>'
-        for i in range(max(TURNI_RICHIESTI, r["fatti"] + r["previsti"])))
-    storico_regola = "".join(
-        f'<span class="tag {"verde" if p["ok"] else "rosso"}">{e(p["nome"])}: {p["turni"]}</span> '
-        for p in r["storico"][:6])
-    regola = (f'<div class="box regola {r["livello"]}"><div class="riga-regola">'
-              f'<b>{icone[r["livello"]]} Regola {TURNI_RICHIESTI} turni ogni {MESI_PERIODO} mesi · '
-              f'{e(r["nome"])}</b><div class="pallini">{pallini}</div></div>'
-              f'<div>{e(r["messaggio"])}</div>'
-              + (f'<details><summary class="sub">Periodi precedenti</summary><div>{storico_regola}</div></details>'
-                 if storico_regola else "") + '</div>')
-
-    righe_att = "".join(
-        f'<tr><td>{e(n)}</td><td class="n">{v["turni"]}</td><td class="n">{f_ore(v["ore_reali"])}</td></tr>'
-        for n, v in d["attivita"])
-    tab_att = (f'<table><tr><th>Attività</th><th class="n">Turni</th><th class="n">Ore reali</th></tr>'
-               f'{righe_att}</table>')
-
-    riepilogo = (f'{regola}<div class="cards">{html_cartelle}</div>{prossimo}{sospetti}'
-                 f'<h3>Monte ore per anno solare</h3><div class="scorri">{tab_anni}</div>{controllo}'
-                 f'<h3>Monte ore ufficiale GAIA</h3><div class="scorri">{tab_gaia}</div>'
-                 f'<h3>Per attività</h3><div class="scorri">{tab_att}</div>')
+    riepilogo = (
+        f'{grafica.stato(d)}{grafica.prossimo(d)}<h3>I tuoi anni</h3>{grafica.quadrati(d)}'
+        f'<p class="sub legenda-punti">Ogni punto è un turno. La riga sotto è verde nei {MESI_PERIODO} mesi '
+        f'in cui hai fatto i {TURNI_RICHIESTI} turni obbligatori, rossa negli altri. '
+        f'Nelle ore ogni turno conta al massimo {TETTO_ORE_TURNO:g} ore.</p>'
+        f'<details class="box totali"><summary>Totale di tutti gli anni: {tot["turni"]} turni, '
+        f'{f_ore(tot["ore_reali"])} ore</summary>'
+        f'<h3>Monte ore per anno solare</h3><div class="scorri">{tab_anni}</div>{controllo}'
+        f'<h3>Monte ore ufficiale GAIA</h3><div class="scorri">{tab_gaia}</div>'
+        f'<h3>Per attività</h3>{tabella_attivita(d["attivita"])}</details>')
 
     # --- schede turni
     effettuati = tabella_turni(
@@ -615,7 +602,7 @@ def costruisci_pagina(d, file_calendario=""):
         occupati = sum(1 for t in d["disponibili"] if not t["mio"] and t.get("impegno") == "sovrapposto")
         nota_cal = (f' {occupati} si sovrappongono a impegni del tuo calendario.' if d["calendario_letto"]
                     else ' (Calendario iPhone non collegato.)')
-        disponibili = (f'<p class="sub">{len(d["disponibili"])} turni nel calendario, '
+        disponibili = (f'<p class="sub">{len(d["disponibili"])} turn{"o" if len(d["disponibili"]) == 1 else "i"} nel calendario, '
                        f'{scoperti} con volontari mancanti.{nota_cal} Tocca un turno per aprirlo su GAIA.</p>'
                        + "".join(blocchi))
     else:
@@ -651,16 +638,16 @@ def costruisci_pagina(d, file_calendario=""):
     if d["qualifiche"]:
         voci = []
         for q in d["qualifiche"]:
-            tag = []
+            tag = [schede_anni.tag_scadenza(q)]
             if q["superata"]:
-                tag.append('<span class="tag grigio">rinnovata</span>')
+                tag.append('<span class="tag grigio">' + e(f"sostituito dal {q['sostituita']}" if q.get("sostituita") else "rinnovata") + '</span>')
             elif q["volte"] > 1:
                 tag.append('<span class="tag verde">più recente</span>')
             if q["online"]:
                 tag.append('<span class="tag blu">online</span>')
             if q["stato"] and q["stato"].lower() != "confermato":
                 tag.append(f'<span class="tag giallo">{e(q["stato"])}</span>')
-            pdf = (f'<a class="bottone" href="{e(q["attestato"])}" target="_blank" rel="noopener">📄 Attestato</a>'
+            pdf = (f'<a class="bottone" href="{e(q["attestato"])}" target="_blank" rel="noopener">Attestato</a>'
                    if q["attestato"] else '<span class="sub">nessun attestato</span>')
             voci.append(
                 f'<div class="voce{" spenta" if q["superata"] else ""}">'
@@ -675,7 +662,7 @@ def costruisci_pagina(d, file_calendario=""):
 
     # --- notifiche e calendario
     notifiche = f"""
-<div class="box"><h3 style="margin-top:0">🔔 Notifiche sul telefono</h3>
+<div class="box"><h3 style="margin-top:0">Notifiche sul telefono</h3>
 <div id="stato-notifiche" class="sub">Controllo lo stato delle notifiche…</div>
 <button type="button" id="attiva-notifiche" class="bottone grande">Attiva notifiche</button>
 <div id="blocco-codice" style="display:none">
@@ -694,7 +681,7 @@ Se hai già il Secret, aggiungi il codice su una nuova riga.</p>
 qualche ora prima del turno, avviso se non sei in regola con i {TURNI_RICHIESTI} turni ogni {MESI_PERIODO} mesi,
 nuove qualifiche. Le notifiche arrivano quando GitHub aggiorna i dati, circa ogni ora.</p></div>
 
-<div class="box"><h3 style="margin-top:0">📅 Turni nel calendario dell'iPhone</h3>
+<div class="box"><h3 style="margin-top:0">Turni nel calendario dell'iPhone</h3>
 <p>Tocca il link e conferma con <b>Abbonati</b>: i turni approvati compaiono nel Calendario e si aggiornano da soli.</p>
 <p><a class="bottone" data-calendario="{e(file_calendario)}" href="#">Aggiungi al Calendario</a></p>
 <details><summary class="sub">Se il link non funziona</summary>
@@ -703,32 +690,32 @@ e incolla questo indirizzo:</p><p class="indirizzo" data-calendario-testo="{e(fi
 <p class="sub">L'indirizzo del calendario è segreto e impossibile da indovinare, ma chi lo conosce può vedere i tuoi turni: non condividerlo.</p></div>
 """
 
-    schede = [
-        ("riepilogo", "Riepilogo", riepilogo),
-        ("effettuati", f"Effettuati ({len(d['effettuati'])})", effettuati),
-        ("dafare", f"Da fare ({len(d['da_fare'])})", da_fare),
-        ("sospeso", f"In sospeso ({len(d['in_sospeso'])})", in_sospeso),
-        ("disponibili", f"Disponibili ({len(d['disponibili'])})", disponibili),
-        ("qualifiche", f"Qualifiche ({len(d['qualifiche'])})", qualifiche),
-        ("grafici", "📊 Grafici", __import__("extra").scheda_grafici(d)),
-        ("resoconto", "🖨️ Resoconto", __import__("extra").scheda_resoconto(d, os.environ.get("NOME_VOLONTARIO", ""))),
-        ("corsi", f"Corsi ({len(d['corsi'])})", corsi),
-        ("notifiche", "🔔 Notifiche", notifiche),
+    import extra
+    altre = [
+        ("sospeso", "In sospeso", len(d["in_sospeso"]), in_sospeso),
+        ("effettuati", "Tutti i turni fatti", len(d["effettuati"]), effettuati),
+        ("corsi", "Corsi aperti", len(d["corsi"]), corsi),
+        ("grafici", "Grafici", "", extra.scheda_grafici(d)),
+        ("resoconto", "Resoconto da stampare", "", extra.scheda_resoconto(
+            d, os.environ.get("NOME_VOLONTARIO") or (d.get("profilo") or {}).get("nome", ""))),
+        ("notifiche", "Notifiche e calendario", "", notifiche),
     ]
-    radio = "".join(
-        f'<input type="radio" name="tab" id="t-{k}"{" checked" if i == 0 else ""}>'
-        for i, (k, _, _) in enumerate(schede))
-    etichette = "".join(f'<label for="t-{k}">{e(n)}</label>' for k, n, _ in schede)
-    pannelli = "".join(f'<section class="pan p-{k}">{c}</section>' for k, _, c in schede)
-    css_tab = " ".join(
-        f'#t-{k}:checked~nav label[for=t-{k}]{{background:var(--rosso);color:#fff}}'
-        f'#t-{k}:checked~main .p-{k}{{display:block}}' for k, _, _ in schede)
-
-    return (f'<style>{CSS_INTERNO}{__import__("extra").CSS_EXTRA}{css_tab}</style>'
-            f'<div class="app">{radio}<header><h1>Rendiconto turni CRI</h1>'
-            f'<div class="sub">Aggiornato {e(f_data(adesso))}</div></header>'
-            f'<nav>{etichette}</nav><main>{pannelli}</main>'
-            f'<footer>Dati letti da GAIA. Le "ore reali" contano al massimo {TETTO_ORE_TURNO:g} ore per turno.</footer></div>')
+    schede = [
+        ("riepilogo", riepilogo),
+        ("dafare", f'<h2 class="titolo">Turni da fare</h2>{da_fare}'),
+        ("disponibili", f'<h2 class="titolo">Turni disponibili</h2>{disponibili}'),
+        ("qualifiche", f'<h2 class="titolo">I tuoi corsi</h2>{qualifiche}'),
+        ("altro", grafica.scheda_altro([(k, n, x) for k, n, x, _ in altre])),
+    ]
+    schede += [(k, f'{grafica.indietro("altro", "Altro")}<h2 class="titolo">{e(n)}</h2>{c}') for k, n, _, c in altre]
+    if d.get("profilo"):
+        schede.append(("profilo", grafica.scheda_profilo(d)))
+    schede += [(f"anno-{a['anno']}", schede_anni.pagina_anno(a, d["per_anno"])) for a in d["per_anno"]]
+    radio = "".join(f'<input type="radio" name="tab" id="t-{k}"{" checked" if i == 0 else ""}>'
+                    for i, (k, _) in enumerate(schede))
+    pannelli = "".join(f'<section class="pan p-{k}">{c}</section>' for k, c in schede)
+    return (f'<style>{CSS_INTERNO}{extra.CSS_EXTRA}{grafica.CSS}{grafica.css_schede([k for k, _ in schede])}</style>'
+            f'<div class="app">{radio}{grafica.testata(d)}<main>{pannelli}</main>{grafica.barra(d)}</div>')
 
 
 CSS_INTERNO = """
@@ -812,27 +799,42 @@ def cifra(testo, password):
 
 PAGINA_ESTERNA = """<!DOCTYPE html>
 <html lang="it"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Turni CRI">
-<meta name="theme-color" content="#cc0000">
+<meta name="theme-color" content="#c8102e">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icona-192.png">
 <title>Rendiconto turni CRI</title>
 <style>
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f5f7;color:#1d1d1f}
-#blocco{max-width:360px;margin:18vh auto;padding:24px;background:#fff;border-radius:18px;border:1px solid #e5e5ea;text-align:center}
-#blocco h1{color:#cc0000;font-size:1.3rem;margin:0 0 6px}
+@font-face{font-family:Barlow;font-weight:400;font-display:swap;src:url(font/testo-400.woff2) format("woff2")}
+@font-face{font-family:Barlow;font-weight:600;font-display:swap;src:url(font/testo-600.woff2) format("woff2")}
+@font-face{font-family:"Barlow Semi Condensed";font-weight:700;font-display:swap;src:url(font/titoli-700.woff2) format("woff2")}
+body{margin:0;font-family:Barlow,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#eef1f4;color:#14213a;min-height:100vh;min-height:100dvh}
+/* fascia rossa fissa dietro ora, Dynamic Island e batteria, anche mentre si scorre */
+body::before{content:"";position:fixed;z-index:10;top:0;left:0;right:0;height:env(safe-area-inset-top);background:#c8102e}
+/* cornice argento attorno alla Dynamic Island: solo app aperta dalla schermata Home e in verticale.
+   L'interno e' nero, cosi' piccole differenze di posizione tra i modelli non si vedono. */
+body::after{content:none;position:fixed;z-index:11;pointer-events:none;box-sizing:border-box;left:50%;top:calc(var(--isola) - 7.5px);width:140px;height:52px;margin-left:-70px;border:3.5px solid transparent;border-radius:26px;background:linear-gradient(#000,#000) padding-box,linear-gradient(105deg,#aeb6bf 0,#f1f4f6 20%,#b7bfc8 40%,#fff 58%,#aab3bd 80%,#e6eaee 100%) border-box;box-shadow:0 1px 2px rgba(80,0,14,.45)}
+@media (orientation:portrait){.isola body::after{content:""}}
+@media print{body::before,body::after{display:none}}
+#blocco{max-width:360px;margin:16vh 20px 0;padding:0 20px 22px;background:#fff;border-radius:6px;overflow:hidden}
+@media(min-width:420px){#blocco{margin:16vh auto 0}}
+#blocco .divisa{background:#c8102e;color:#fff;margin:0 -20px 18px;padding:20px 0 12px}
+#blocco .divisa h1,#blocco .divisa p{padding:0 20px;margin:0;color:#fff}
+#blocco .divisa i{display:block;height:9px;margin-top:7px;background:linear-gradient(100deg,#aeb6bf 0,#e9edf0 22%,#c3cad1 45%,#f7f9fa 63%,#b9c1c9 82%,#dfe4e8 100%)}
+#blocco .divisa p{margin-bottom:16px}
+#blocco h1{font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:700;font-size:2.1rem;line-height:1.15}
 #blocco input[type=password]{width:100%;box-sizing:border-box;padding:12px;font-size:1rem;border:1px solid #ccc;border-radius:10px;margin:14px 0 10px}
-#blocco button{width:100%;padding:12px;font-size:1rem;border:0;border-radius:10px;background:#cc0000;color:#fff;font-weight:600;cursor:pointer}
+#blocco button{width:100%;padding:12px;font-size:1rem;border:0;border-radius:5px;background:#c8102e;font-family:inherit;color:#fff;font-weight:600;cursor:pointer}
 #blocco label{font-size:.85rem;color:#6e6e73;display:block;margin-top:10px}
 #errore{color:#b00000;font-size:.9rem;min-height:1.2em}
 </style></head><body>
 <form id="blocco" onsubmit="apri(event)">
-<h1>Rendiconto turni CRI</h1><div style="color:#6e6e73;font-size:.9rem">Pagina protetta</div>
+<div class="divisa"><h1>Turni CRI</h1><p>Inserisci la password per aprire</p><i></i><i></i></div>
 <input type="password" id="pw" placeholder="Password" autocomplete="current-password" autofocus>
 <button type="submit">Apri</button>
 <label><input type="checkbox" id="ricorda"> Ricorda su questo dispositivo</label>
@@ -840,6 +842,15 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,san
 </form>
 <div id="contenuto"></div>
 <script>
+(() => {  // modelli con Dynamic Island: distanza dell'isola dal bordo alto, per misura dello schermo
+  const alto = {"402x874": 14, "440x956": 14, "393x852": 11, "430x932": 11}[
+    Math.min(screen.width, screen.height) + "x" + Math.max(screen.width, screen.height)];
+  const app = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+  if (alto && app && /iphone/i.test(navigator.userAgent)) {
+    document.documentElement.classList.add("isola");
+    document.documentElement.style.setProperty("--isola", alto + "px");
+  }
+})();
 const DATI = __DATI__;
 const VAPID = "__VAPID__";
 const b = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -919,6 +930,10 @@ async function attivaNotifiche(){
 }
 function dopoApertura(){
   apriScheda();
+  document.querySelectorAll("input[name=tab]").forEach(i => i.addEventListener("change", () => window.scrollTo(0, 0)));
+  document.querySelectorAll("label[role=button]").forEach(l => l.addEventListener("keydown", ev => {
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); l.click(); }
+  }));
   document.querySelectorAll("[data-calendario]").forEach(a => {
     const u = new URL(a.dataset.calendario, location.href);
     a.href = "webcal://" + u.host + u.pathname;
@@ -1030,6 +1045,8 @@ def scrivi_sito(interno, password, cartella="sito", vapid_pubblica="", calendari
     Path(cartella, "robots.txt").write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
     Path(cartella, "sw.js").write_text(SERVICE_WORKER, encoding="utf-8")
     Path(cartella, "manifest.webmanifest").write_text(json.dumps(MANIFEST, ensure_ascii=False), encoding="utf-8")
+    import shutil
+    shutil.copytree(Path(__file__).with_name("font"), Path(cartella, "font"), dirs_exist_ok=True)
     for nome, lato in (("icona-192.png", 192), ("icona-512.png", 512), ("apple-touch-icon.png", 180)):
         disegna_icona(lato).save(Path(cartella, nome))
     if calendario:
@@ -1038,64 +1055,130 @@ def scrivi_sito(interno, password, cartella="sito", vapid_pubblica="", calendari
 
 
 # ------------------------------------------------------------------ GAIA (Playwright)
+TENTATIVI_GAIA = int(os.environ.get("TENTATIVI_GAIA", "3"))
+ATTESA_TENTATIVI = float(os.environ.get("ATTESA_TENTATIVI", "20"))   # secondi, raddoppia ogni volta
+AVVISO_DOPO_FALLIMENTI = 6     # email di GitHub solo dopo 6 aggiornamenti saltati di fila, poi ogni 24
+
+
+class GaiaNonRaggiungibile(Exception):
+    """GAIA non risponde o e' in manutenzione: non dipende dalle credenziali."""
+
+
+def apri(pagina, url):
+    """Apre una pagina di GAIA riprovando se il sito non risponde."""
+    from playwright.sync_api import Error
+    motivo = ""
+    for n in range(TENTATIVI_GAIA):
+        if n:
+            time.sleep(ATTESA_TENTATIVI * 2 ** (n - 1))
+        try:
+            # non aspetto immagini e script esterni: basta il contenuto della pagina
+            risposta = pagina.goto(url, wait_until="domcontentloaded")
+            if risposta is None or risposta.status < 500:
+                return
+            motivo = f"errore {risposta.status}"
+        except Error as errore:
+            motivo = "tempo scaduto" if "Timeout" in str(errore) else "connessione non riuscita"
+        print(f"Avviso: GAIA non risponde ({motivo}), tentativo {n + 1} di {TENTATIVI_GAIA}.")
+    raise GaiaNonRaggiungibile(motivo)
+
+
 def scarica_da_gaia(email, password):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import Error, sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch()
         pagina = browser.new_page(locale="it-IT", timezone_id="Europe/Rome")
         pagina.set_default_timeout(45_000)
-
-        print("Accesso a GAIA...")
-        pagina.goto(f"{GAIA}/login/")
-        pagina.fill('input[name="auth-username"]', email)
-        pagina.fill('input[name="auth-password"]', password)
-        pagina.press('input[name="auth-password"]', "Enter")
-        pagina.wait_for_load_state("networkidle")
-        if "/login" in pagina.url:
-            browser.close()
-            sys.exit("ERRORE: accesso a GAIA non riuscito. Controlla GAIA_EMAIL e GAIA_PASSWORD nei Secrets.")
-        print("Accesso riuscito.")
-
-        print("Lettura storico e monte ore...")
-        pagina.goto(f"{GAIA}/attivita/storico/")
         try:
-            pagina.select_option("#id_periodo", "365")
-            pagina.click("form:has(#id_periodo) button[type=submit]")
-            pagina.wait_for_load_state("networkidle")
-        except Exception:
-            print("Avviso: pulsante Calcola non trovato, uso le statistiche gia' mostrate.")
+            return _leggi_gaia(pagina, email, password)
+        except Error as errore:
+            raise GaiaNonRaggiungibile(type(errore).__name__) from None
+        finally:
+            browser.close()
+
+
+def _leggi_gaia(pagina, email, password):
+    from playwright.sync_api import Error
+    print("Accesso a GAIA...")
+    apri(pagina, f"{GAIA}/login/")
+    pagina.fill('input[name="auth-username"]', email)
+    pagina.fill('input[name="auth-password"]', password)
+    pagina.press('input[name="auth-password"]', "Enter", no_wait_after=True)
+    try:
+        pagina.wait_for_url(lambda u: "/login" not in u, wait_until="domcontentloaded")
+    except Error:
+        if pagina.query_selector('input[name="auth-password"]'):
+            sys.exit("ERRORE: accesso a GAIA non riuscito. Controlla GAIA_EMAIL e GAIA_PASSWORD nei Secrets.")
+        raise
+    print("Accesso riuscito.")
+
+    print("Lettura storico e monte ore...")
+    apri(pagina, f"{GAIA}/attivita/storico/")
+    try:
+        pagina.select_option("#id_periodo", "365", timeout=10_000)
+        with pagina.expect_navigation(wait_until="domcontentloaded"):
+            pagina.click("form:has(#id_periodo) button[type=submit]", timeout=10_000, no_wait_after=True)
+    except Error:
+        print("Avviso: pulsante Calcola non riuscito.")
+    storico = pagina.content()
+    if "Storico delle richieste" not in storico:
+        apri(pagina, f"{GAIA}/attivita/storico/")
         storico = pagina.content()
 
-        print("Lettura calendario turni disponibili...")
-        calendari, visti = [], set()
-        pagina.goto(f"{GAIA}/attivita/calendario/")
-        for n in range(SETTIMANE_CALENDARIO):
-            calendari.append(pagina.content())
-            visti.add(pagina.url)
-            avanti = None
-            for a in pagina.query_selector_all('a[href*="/attivita/calendario/"]'):
-                interno = (a.inner_html() or "").lower()
-                if any(x in interno for x in ("succ", "avanti", "chevron-right", "arrow-right",
-                                              "angle-right", "»", "›", "&gt;")):
-                    avanti = a.get_attribute("href")
-            if not avanti or link_assoluto(avanti) in visti or avanti in visti:
-                break
-            pagina.goto(link_assoluto(avanti))
-        print(f"Settimane di calendario lette: {len(calendari)}")
+    print("Lettura calendario turni disponibili...")
+    calendari, visti = [], set()
+    apri(pagina, f"{GAIA}/attivita/calendario/")
+    for _ in range(SETTIMANE_CALENDARIO):
+        calendari.append(pagina.content())
+        visti.add(pagina.url)
+        avanti = None
+        for a in pagina.query_selector_all('a[href*="/attivita/calendario/"]'):
+            interno = (a.inner_html() or "").lower()
+            if any(x in interno for x in ("succ", "avanti", "chevron-right", "arrow-right",
+                                          "angle-right", "»", "›", "&gt;")):
+                avanti = a.get_attribute("href")
+        if not avanti or link_assoluto(avanti) in visti or avanti in visti:
+            break
+        apri(pagina, link_assoluto(avanti))
+    print(f"Settimane di calendario lette: {len(calendari)}")
 
-        print("Lettura corsi aperti...")
-        pagina.goto(f"{GAIA}/aspirante/corsi/")
-        corsi = pagina.content()
+    print("Lettura corsi aperti...")
+    apri(pagina, f"{GAIA}/aspirante/corsi/")
+    corsi = pagina.content()
 
-        print("Lettura qualifiche...")
-        try:
-            pagina.goto(f"{GAIA}/utente/curriculum/TC/")
-            qualifiche = pagina.content()
-        except Exception:
-            print("Avviso: pagina qualifiche non letta.")
-            qualifiche = ""
-        browser.close()
-    return storico, calendari, corsi, qualifiche
+    print("Lettura qualifiche...")
+    apri(pagina, f"{GAIA}/utente/curriculum/TC/")
+    return storico, calendari, corsi, pagina.content()
+
+
+def leggi_pacchetto(percorso, password):
+    """Pagine di GAIA lette dal PC di casa, cifrate con la password della pagina."""
+    import gzip
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+    c = {k: base64.b64decode(v) for k, v in json.loads(Path(percorso).read_text(encoding="utf-8")).items()}
+    chiave = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=c["s"], iterations=250_000).derive(password.encode())
+    try:
+        testo = AESGCM(chiave).decrypt(c["i"], c["d"], None)
+    except Exception:
+        sys.exit("ERRORE: i dati del PC non si aprono. PASSWORD_PAGINA sul PC e su GitHub devono essere uguali.")
+    return json.loads(gzip.decompress(base64.b64decode(testo)))
+
+
+def segna_esito(pronto):
+    """Dice al workflow se c'e' una pagina nuova da pubblicare e conta i fallimenti di fila."""
+    f = Path(os.environ.get("FILE_STATO", "stato/stato.json")).with_name("fallimenti.json")
+    try:
+        n = 0 if pronto else json.loads(f.read_text())["di_fila"] + 1
+    except Exception:
+        n = 0 if pronto else 1
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"di_fila": n}))
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write(f"pronto={'si' if pronto else 'no'}\n")
+    return n
 
 
 def leggi_impegni(calendario, adesso):
@@ -1128,6 +1211,7 @@ def leggi_impegni(calendario, adesso):
 # ------------------------------------------------------------------ avvio
 def main():
     adesso = datetime.now(FUSO)
+    letto = profilo = None
     if len(sys.argv) >= 3 and sys.argv[1] == "--prova":
         cartella = Path(sys.argv[2])
         storico = (cartella / "storico.html").read_text(encoding="utf-8")
@@ -1138,6 +1222,9 @@ def main():
         if len(sys.argv) >= 4:
             adesso = datetime.strptime(sys.argv[3], "%Y-%m-%d %H:%M").replace(tzinfo=FUSO)
         password_pagina = os.environ.get("PASSWORD_PAGINA", "prova")
+        sys.path.insert(0, str(Path(__file__).with_name("pc")))
+        import raccogli
+        profilo = raccogli.leggi_profilo()
     else:
         email = os.environ.get("GAIA_EMAIL")
         password = os.environ.get("GAIA_PASSWORD")
@@ -1146,7 +1233,22 @@ def main():
                                    ("PASSWORD_PAGINA", password_pagina)) if not v]
         if mancanti:
             sys.exit("ERRORE: mancano questi Secrets su GitHub: " + ", ".join(mancanti))
-        storico, calendari, corsi, qualifiche = scarica_da_gaia(email, password)
+        file_pc = os.environ.get("FILE_GAIA", "gaia.enc")
+        try:
+            if Path(file_pc).exists() and Path(file_pc).stat().st_size:
+                p = leggi_pacchetto(file_pc, password_pagina)
+                storico, calendari, corsi, qualifiche = p["storico"], p["calendari"], p["corsi"], p["qualifiche"]
+                letto, profilo = datetime.fromisoformat(p["letto"]), p.get("profilo")
+                print(f"Uso i dati letti dal PC {(adesso - letto).total_seconds() / 3600:.0f} ore fa.")
+            else:
+                storico, calendari, corsi, qualifiche = scarica_da_gaia(email, password)
+        except GaiaNonRaggiungibile as errore:
+            n = segna_esito(False)
+            print(f"::warning::GAIA non raggiungibile ({errore}). La pagina online resta quella di prima. "
+                  f"Aggiornamenti saltati di fila: {n}.")
+            if n == AVVISO_DOPO_FALLIMENTI or n % 24 == 0:
+                sys.exit(f"ERRORE: GAIA non risponde da {n} aggiornamenti di fila.")
+            return
 
     calendario, visti = [], set()
     for c in calendari:
@@ -1159,6 +1261,8 @@ def main():
     eventi = leggi_impegni(calendario, adesso)
     dati = analizza(leggi_storico(storico), leggi_statistiche(storico),
                     calendario, leggi_corsi(corsi), adesso, leggi_qualifiche(qualifiche), eventi)
+    dati["letto"] = letto or adesso
+    dati["profilo"] = profilo
 
     import extra
     prova_meteo = None
@@ -1184,6 +1288,7 @@ def main():
         contatto="mailto:" + (os.environ.get("GAIA_EMAIL") or "rendiconto@example.com"),
         prova=prova,
         notifica_disponibili=os.environ.get("NOTIFICA_DISPONIBILI", "no").lower() in ("si", "sì", "yes", "1"))
+    segna_esito(True)
     # Solo numeri nei log (i log di un repository pubblico sono visibili a tutti)
     print(f"Fatto: {len(dati['effettuati'])} effettuati, {len(dati['da_fare'])} da fare, "
           f"{len(dati['in_sospeso'])} in sospeso, {len(dati['disponibili'])} disponibili, "

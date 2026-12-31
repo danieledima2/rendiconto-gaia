@@ -1,0 +1,10 @@
+{
+  "fonte": "Scadenziario corsi di formazione, CRI Casarano",
+  "corsi": [
+    {"nome": "Salute e sicurezza volontari (SICC/SICCOL)", "breve": "Sicurezza", "parole": ["sicurezza per volontari", "siccol", "(sicc)"], "mesi": 48},
+    {"nome": "OPEM", "parole": ["attività di emergenza", "opem"], "mesi": 24},
+    {"nome": "BLSD sanitario", "parole": ["blsd sanitario", "eblsds"], "mesi": 12},
+    {"nome": "BLSD laico", "parole": ["blsd laico", "eblsdl"], "mesi": 24, "sostituito_da": "BLSD sanitario"},
+    {"nome": "TSSA", "parole": ["soccorso in ambulanza", "tssa"], "mesi": 12}
+  ]
+}

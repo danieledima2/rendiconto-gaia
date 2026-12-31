@@ -182,7 +182,7 @@ def riga_dettagli_turno(t):
 
 
 # ------------------------------------------------------------------ grafici (SVG)
-ROSSO, BLU, AMBRA = "#cc0000", "#2f6fd0", "#c98a00"
+ROSSO, BLU, AMBRA = "#c8102e", "#2f6fd0", "#c98a00"
 GRIGLIA, TESTO, TESTO2 = "#e5e5ea", "#1d1d1f", "#6e6e73"
 
 

@@ -1,3 +1,9 @@
 sito/
 __pycache__/
 *.html
+gaia.enc
+stato/
+pc/ambiente/
+pc/profilo/
+pc/registro.txt
+pc/credenziali_da_rivedere.txt

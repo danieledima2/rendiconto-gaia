@@ -219,6 +219,15 @@ def prepara_notifiche(dati, stato, adesso, titolo_breve, notifica_disponibili=Fa
         if k not in s["qualifiche"]:
             aggiungi("🎓 Nuova qualifica su GAIA", q["nome"], "qualifiche")
             s["qualifiche"][k] = ora
+        # scadenza del corso: un avviso quando si avvicina, uno a 30 giorni, uno quando e' scaduto
+        if q.get("giorni") is not None and q.get("validita") in ("vicina", "scaduta"):
+            soglia = "scaduto" if q["giorni"] < 0 else "30" if q["giorni"] <= 30 else "vicina"
+            avvisi = s.setdefault("scadenze", {})
+            chiave = f'{k}|{q["scadenza"]:%Y-%m-%d}'
+            if avvisi.get(chiave) != soglia:
+                avvisi[chiave] = soglia
+                titolo = "⚠ Corso scaduto" if soglia == "scaduto" else "⏳ Corso in scadenza"
+                aggiungi(titolo, f'{q["nome"]}: {q["scadenza"]:%d/%m/%Y}', "qualifiche")
 
     gruppi = {"comitato": (0,), "regione": (0, 1), "tutti": (0, 1, 2)}.get(
         os.environ.get("NOTIFICA_CORSI", "regione").lower(), ())
