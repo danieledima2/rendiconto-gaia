@@ -2,7 +2,7 @@ name: Rendiconto GAIA
 
 on:
   schedule:
-    - cron: '23 * * * *'     # ogni ora
+    - cron: "23 */3 * * *"   # ogni 3 ore
   workflow_dispatch:          # pulsante "Run workflow" per avviarlo a mano
 
 permissions:
