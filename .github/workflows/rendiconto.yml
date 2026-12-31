@@ -2,7 +2,7 @@ name: Rendiconto GAIA
 
 on:
   schedule:
-    - cron: "23 */3 * * *"   # ogni 3 ore
+    - cron: '23 * * * *'     # ogni ora
   workflow_dispatch:          # pulsante "Run workflow" per avviarlo a mano
 
 permissions:
@@ -17,11 +17,14 @@ concurrency:
 jobs:
   crea:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      pronto: ${{ steps.leggi.outputs.pronto }}
     env:
       TZ: Europe/Rome
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Installa programmi
@@ -29,12 +32,16 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
       - name: Recupera lo stato delle notifiche
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: stato
           key: stato-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: stato-
+      - name: Recupera i dati di GAIA letti dal PC
+        run: |
+          if git fetch -q --depth 1 origin dati; then git show FETCH_HEAD:gaia.enc > gaia.enc; else echo "Nessun dato dal PC"; fi
       - name: Leggi GAIA, crea la pagina e invia le notifiche
+        id: leggi
         env:
           GAIA_EMAIL: ${{ secrets.GAIA_EMAIL }}
           GAIA_PASSWORD: ${{ secrets.GAIA_PASSWORD }}
@@ -45,20 +52,23 @@ jobs:
           NOTIFICA_DISPONIBILI: "no"   # metti "si" per un avviso sui nuovi turni senza volontari
         run: python rendiconto.py
       - name: Salva lo stato delle notifiche
-        uses: actions/cache/save@v4
+        if: always() && steps.leggi.outputs.pronto != ''
+        uses: actions/cache/save@v5
         with:
           path: stato
           key: stato-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.leggi.outputs.pronto == 'si'
         with:
           path: sito
 
   pubblica:
     needs: crea
+    if: needs.crea.outputs.pronto == 'si'   # se GAIA non risponde resta online la pagina di prima
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
